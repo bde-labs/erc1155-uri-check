@@ -1,0 +1,10 @@
+uri no-id error: the uri has no {id}, so every token ID gets this same URI
+uri files-skipped info: the last path segment of the uri has no {id}, so file names cannot be built; DIR was not checked
+314592 hex info: 000000000000000000000000000000000000000000000000000000000004cce0
+0x2a hex info: 000000000000000000000000000000000000000000000000000000000000002a
+0 hex info: 0000000000000000000000000000000000000000000000000000000000000000
+table: id file present
+table: 314592 - -
+table: 0x2a - -
+table: 0 - -
+not checked: whether any URL answers, image contents, the contract's uri() return value, ERC-165, events
