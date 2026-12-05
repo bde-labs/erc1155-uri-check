@@ -1,0 +1,11 @@
+{
+  "name": "Made-up Badge",
+  "decimals": 0,
+  "description": "A made-up token for this demo.",
+  "image": "https://example.invalid/images/{id}.png",
+  "localization": {
+    "uri": "https://example.invalid/meta/{locale}/{id}.json",
+    "default": "en",
+    "locales": ["en", "es", "fr"]
+  }
+}
