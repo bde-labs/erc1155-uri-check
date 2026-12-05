@@ -1,0 +1,6 @@
+{
+  "name": "Made-up Item Zero",
+  "description": "A made-up token for this demo.",
+  "image": "https://example.invalid/images/zero.png",
+  "attributes": [{"trait_type": "color", "value": "blue"}]
+}

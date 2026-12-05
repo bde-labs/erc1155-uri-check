@@ -1,0 +1,36 @@
+#!/usr/bin/env bash
+# Runs the tests and the CLI on the committed samples. Offline, standard library only, writes no files.
+set -euo pipefail
+cd "$(dirname "$0")"
+export PYTHONDONTWRITEBYTECODE=1
+
+python3 -B -m unittest discover -s tests -t . -q
+
+URI='https://example.invalid/meta/{id}.json'
+
+expect() {
+  local want_rc="$1" expected="$2"; shift 2
+  local out rc=0
+  out="$("$@")" || rc=$?
+  if [ "$rc" != "$want_rc" ]; then
+    echo "check: exit $rc, wanted $want_rc: $*" >&2; exit 1
+  fi
+  if [ "$out" != "$(cat "$expected")" ]; then
+    echo "check: output differs from $expected" >&2; exit 1
+  fi
+}
+
+expect 0 samples/clean.expected python3 -B -m erc1155_uri_check --uri "$URI" --ids samples/clean-ids.txt samples/clean
+expect 1 samples/mixed.expected python3 -B -m erc1155_uri_check --uri "$URI" --ids samples/mixed-ids.txt samples/mixed
+expect 0 samples/erc721.expected python3 -B -m erc1155_uri_check --standard erc721 --uri "$URI" --ids samples/clean-ids.txt samples/clean
+expect 1 samples/no-id.expected python3 -B -m erc1155_uri_check --uri 'https://example.invalid/meta.json' --ids samples/clean-ids.txt samples/clean
+
+for args in "samples/empty-ids.txt samples/clean" "samples/clean-ids.txt samples/no-such-folder"; do
+  rc=0
+  # shellcheck disable=SC2086
+  out="$(python3 -B -m erc1155_uri_check --uri "$URI" --ids $args 2>/dev/null)" || rc=$?
+  if [ "$rc" != 2 ] || [ -n "$out" ]; then
+    echo "check: --ids $args should exit 2 with no output (got $rc)" >&2; exit 1
+  fi
+done
+echo "check: ok"
