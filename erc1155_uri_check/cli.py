@@ -1,7 +1,7 @@
 import os
 import stat
 import sys
-from typing import Callable, Dict, Iterator, Mapping
+from typing import Callable, Dict, Iterator, Mapping, Optional
 from . import checks, ids
 
 USAGE = 'usage: python3 -B -m erc1155_uri_check [--standard erc1155|erc721] --uri TEMPLATE --ids IDS.txt DIR\nChecks made-up ERC-1155 token IDs and metadata files offline. Engineering demo on made-up data.\n'
@@ -18,18 +18,32 @@ def read_file(path) -> bytes:
         return stream.read(1000001)
 
 
-def read_dir_file(path) -> bytes:
+# Where the platform can open a file relative to a folder descriptor, DIR is opened
+# once and the scan and every lazy read go through that descriptor.
+ANCHORED = os.open in os.supports_dir_fd and os.scandir in os.supports_fd
+
+
+def open_dir(path) -> int:
+    """Opens DIR once. A link given as DIR itself is followed here, as before. After
+    this, renaming DIR or swapping it (or any folder above it) for a link cannot move
+    a lazy read to another folder."""
+    return os.open(path, os.O_RDONLY | getattr(os, 'O_DIRECTORY', 0) | getattr(os, 'O_CLOEXEC', 0))
+
+
+def read_dir_file(name, dir_fd=None) -> bytes:
     """Reads one listed DIR file without following a symbolic link at that name.
 
-    The scan keeps only regular files, but a name can be swapped for a link or a
-    FIFO before the lazy read. O_NOFOLLOW refuses a link, O_NONBLOCK keeps a FIFO
-    from blocking the open, and fstat refuses anything that is not a regular file.
-    Every refusal is an OSError, so the file is reported unreadable."""
+    With dir_fd, name is opened relative to the DIR descriptor kept from the scan, so
+    the read stays in the scanned folder even if DIR is replaced. The scan keeps only
+    regular files, but a name can be swapped for a link or a FIFO before the lazy read.
+    O_NOFOLLOW refuses a link, O_NONBLOCK keeps a FIFO from blocking the open, and
+    fstat refuses anything that is not a regular file. Every refusal is an OSError,
+    so the file is reported unreadable."""
     flags = os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0) | getattr(os, 'O_CLOEXEC', 0)
-    fd = os.open(path, flags)
+    fd = os.open(name, flags) if dir_fd is None else os.open(name, flags, dir_fd=dir_fd)
     try:
         if not stat.S_ISREG(os.fstat(fd).st_mode):
-            raise OSError('not a regular file: ' + str(path))
+            raise OSError('not a regular file: ' + str(name))
         with os.fdopen(fd, 'rb') as stream:
             fd = None
             return stream.read(1000001)
@@ -39,14 +53,21 @@ def read_dir_file(path) -> bytes:
 
 
 class DirFiles(Mapping[str, bytes]):
-    """The regular files of one folder. The names are known; a file's bytes are read only when it is looked up."""
+    """The regular files of one folder. The names are known; a file's bytes are read only when it is looked up.
 
-    def __init__(self, paths: Dict[str, str], read: Callable[[str], bytes]):
+    With dir_fd, each key is read as read(name, dir_fd); without it, as read(path).
+    close() releases the folder descriptor."""
+
+    def __init__(self, paths: Dict[str, str], read: Callable[..., bytes], dir_fd: Optional[int] = None):
         self._paths = paths
         self._read = read
+        self._dir_fd = dir_fd
 
     def __getitem__(self, name: str) -> bytes:
-        return self._read(self._paths[name])
+        path = self._paths[name]
+        if self._dir_fd is None:
+            return self._read(path)
+        return self._read(path, self._dir_fd)
 
     def __contains__(self, name) -> bool:
         return name in self._paths
@@ -57,17 +78,33 @@ class DirFiles(Mapping[str, bytes]):
     def __len__(self) -> int:
         return len(self._paths)
 
+    def close(self) -> None:
+        if self._dir_fd is not None:
+            os.close(self._dir_fd)
+            self._dir_fd = None
 
-def list_dir(path, scan=os.scandir, read=read_dir_file) -> DirFiles:
-    """Scans names only. No file content is read here, so the file limit fires before any file is opened."""
-    paths = {}
-    with scan(path) as entries:
-        for entry in entries:
-            if entry.is_file(follow_symlinks=False):
-                if len(paths) >= MAX_FILES:
-                    raise TooManyFiles()
-                paths[entry.name] = entry.path
-    return DirFiles(paths, read)
+
+def list_dir(path, scan=os.scandir, read=read_dir_file, opener=None) -> DirFiles:
+    """Scans names only. No file content is read here, so the file limit fires before any file is opened.
+
+    opener(path) returns a folder descriptor; the scan and the later reads use it.
+    By default DIR is opened once where the platform supports it."""
+    if opener is None and ANCHORED and scan is os.scandir:
+        opener = open_dir
+    dir_fd = opener(path) if opener is not None else None
+    try:
+        paths = {}
+        with scan(path if dir_fd is None else dir_fd) as entries:
+            for entry in entries:
+                if entry.is_file(follow_symlinks=False):
+                    if len(paths) >= MAX_FILES:
+                        raise TooManyFiles()
+                    paths[entry.name] = entry.path if dir_fd is None else entry.name
+    except BaseException:
+        if dir_fd is not None:
+            os.close(dir_fd)
+        raise
+    return DirFiles(paths, read, dir_fd)
 
 
 def render(report) -> str:
@@ -137,7 +174,12 @@ def main(argv, stdout, stderr, reader=read_file, lister=list_dir) -> int:
         return error(checks.show(dirs[0]) + ' has more than %d files' % MAX_FILES)
     except OSError:
         return error('cannot read directory ' + checks.show(dirs[0]))
-    report = checks.check_collection(options['--uri'], text, files, standard)
+    try:
+        report = checks.check_collection(options['--uri'], text, files, standard)
+    finally:
+        close = getattr(files, 'close', None)
+        if close is not None:
+            close()
     stdout.write(render(report))
     return 1 if report.has_error else 0
 
