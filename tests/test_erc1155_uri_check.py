@@ -93,6 +93,11 @@ class FakeScan:
         return False
 
 
+def close_later(test, files):
+    """Releases a DirFiles folder descriptor when the test ends."""
+    test.addCleanup(getattr(files, "close", lambda: None))
+
+
 class RecordingReader:
     """Stands in for read_file. Records each path it reads."""
 
@@ -488,12 +493,14 @@ class NoFollowRead(unittest.TestCase):
 
     def test_regular_file_is_read(self):
         files = list_dir(self.dir)
+        close_later(self, files)
         self.assertEqual(files[NAME], b"{}")
 
     def test_symlink_swapped_in_after_scan_is_not_followed(self):
         if not hasattr(os, "O_NOFOLLOW"):
             self.skipTest("no O_NOFOLLOW on this platform")
         files = list_dir(self.dir)
+        close_later(self, files)
         os.remove(self.path)
         os.symlink(self.outside, self.path)
         with self.assertRaises(OSError):
@@ -505,12 +512,93 @@ class NoFollowRead(unittest.TestCase):
         if not hasattr(os, "mkfifo"):
             self.skipTest("no FIFOs on this platform")
         files = list_dir(self.dir)
+        close_later(self, files)
         os.remove(self.path)
         os.mkfifo(self.path)
         with self.assertRaises(OSError):
             read_dir_file(self.path)
         with self.assertRaises(OSError):
             files[NAME]
+
+
+# The tool anchors reads to DIR only where the platform can open relative to a folder descriptor.
+ANCHORED = os.open in os.supports_dir_fd and os.scandir in os.supports_fd
+
+
+class AnchoredDir(unittest.TestCase):
+    """Lazy reads stay in the scanned folder even if DIR is renamed or replaced after the scan."""
+
+    def setUp(self):
+        if not ANCHORED:
+            self.skipTest("no dir_fd support on this platform")
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.dir = os.path.join(self.tmp.name, "d")
+        os.mkdir(self.dir)
+        with open(os.path.join(self.dir, NAME), "wb") as stream:
+            stream.write(b"{}")
+        self.other = os.path.join(self.tmp.name, "other")
+        os.mkdir(self.other)
+        with open(os.path.join(self.other, NAME), "wb") as stream:
+            stream.write(b'{"name": "other"}')
+
+    def scan(self, path):
+        files = list_dir(path)
+        close_later(self, files)
+        return files
+
+    def test_dir_swapped_for_link_after_scan_reads_scanned_folder(self):
+        files = self.scan(self.dir)
+        os.rename(self.dir, self.dir + ".old")
+        os.symlink(self.other, self.dir)
+        self.assertEqual(files[NAME], b"{}")
+
+    def test_dir_replaced_by_folder_after_scan_reads_scanned_folder(self):
+        files = self.scan(self.dir)
+        os.rename(self.dir, self.dir + ".old")
+        os.rename(self.other, self.dir)
+        self.assertEqual(files[NAME], b"{}")
+
+    def test_parent_replaced_after_scan_reads_scanned_folder(self):
+        parent = os.path.join(self.tmp.name, "p")
+        os.mkdir(parent)
+        os.rename(self.dir, os.path.join(parent, "d"))
+        files = self.scan(os.path.join(parent, "d"))
+        os.rename(parent, parent + ".old")
+        os.mkdir(parent)
+        os.rename(self.other, os.path.join(parent, "d"))
+        self.assertEqual(files[NAME], b"{}")
+
+    def test_link_given_as_dir_is_still_scanned(self):
+        link = os.path.join(self.tmp.name, "link")
+        os.symlink(self.dir, link)
+        files = self.scan(link)
+        self.assertEqual((sorted(files), files[NAME]), ([NAME], b"{}"))
+
+    def test_main_closes_the_dir_descriptor(self):
+        made = []
+
+        def lister(path):
+            made.append(list_dir(path))
+            return made[-1]
+
+        out, err = io.StringIO(), io.StringIO()
+        code = main(["--uri", URI, "--ids", "ids.txt", self.dir], out, err, lambda path: b"314592\n", lister)
+        self.assertEqual((code, err.getvalue()), (0, ""))
+        self.assertIsNone(made[0]._dir_fd)
+
+    def test_too_many_files_closes_the_dir_descriptor(self):
+        opened = []
+
+        def opener(path):
+            opened.append(os.open(path, os.O_RDONLY))
+            return opened[-1]
+
+        entries = [FakeEntry("%05d.json" % i) for i in range(MAX_FILES + 1)]
+        with self.assertRaises(TooManyFiles):
+            list_dir(self.dir, FakeScan(entries), RecordingReader({}), opener)
+        with self.assertRaises(OSError):
+            os.fstat(opened[0])
 
 
 class Cli(unittest.TestCase):
